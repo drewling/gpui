@@ -204,14 +204,9 @@ pub trait Scheduler: Send + Sync {
     fn timer(&self, timeout: Duration) -> Timer;
     fn clock(&self) -> Arc<dyn Clock>;
 
-    /// Starts a session without waiting for its thread to initialize. `initialize`
-    /// runs on the destination thread before it drains any submitted work.
+    /// Starts a session without waiting for its thread to initialize.
     /// Thread-backed schedulers delegate to [`DedicatedExecutor::start_thread`].
-    fn start_dedicated_session(
-        self: Arc<Self>,
-        options: DedicatedOptions,
-        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
-    ) -> DedicatedExecutor;
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor;
 
     fn as_test(&self) -> Option<&TestScheduler> {
         None

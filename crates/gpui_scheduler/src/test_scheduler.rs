@@ -757,13 +757,10 @@ impl Scheduler for TestScheduler {
     fn start_dedicated_session(
         self: Arc<Self>,
         _options: crate::DedicatedOptions,
-        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
     ) -> crate::DedicatedExecutor {
-        let spawner = self.foreground();
-        let session_id = spawner.session_id();
+        let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
-        initialize(spawner);
-        crate::DedicatedExecutor::from_dispatch(move |runnable| {
+        crate::DedicatedExecutor::from_dispatch(session_id, move |runnable| {
             if let Some(scheduler) = weak_scheduler.upgrade() {
                 scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal);
                 return;
@@ -771,8 +768,14 @@ impl Scheduler for TestScheduler {
             // After teardown there is no test loop to drain cancellations.
             // Only Send submissions use this queue; their destructors must
             // not re-enter the wake source while it still holds a lock.
-            #[cfg(not(target_family = "wasm"))]
-            blocking::unblock(move || drop(runnable)).detach();
+            cfg_select! {
+                target_family = "wasm" => {
+                    wasm_bindgen_futures::spawn_local(async move { drop(runnable) });
+                }
+                _ => {
+                    blocking::unblock(move || drop(runnable)).detach();
+                }
+            }
         })
     }
 

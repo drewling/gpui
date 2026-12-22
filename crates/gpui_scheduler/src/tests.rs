@@ -272,7 +272,9 @@ fn dedicated_wake_after_test_scheduler_teardown_does_not_destroy_inline() {
 #[test]
 fn dedicated_dispatch_lives_until_cleanup_not_until_the_last_waker() {
     let (sender, queue) = flume::unbounded();
-    let dedicated = DedicatedExecutor::from_dispatch(move |entry| sender.send(entry).unwrap());
+    let dedicated = DedicatedExecutor::from_dispatch(SessionId::new(0), move |entry| {
+        sender.send(entry).unwrap()
+    });
     let (tx, rx) = oneshot::channel();
     let mut tx = Some(tx);
     let task = dedicated.spawn(future::poll_fn(move |cx| {
@@ -342,6 +344,21 @@ fn test_dedicated_executor_spawn() {
         let task = dedicated.spawn(async move { 42 });
         assert_eq!(task.await, 42);
     });
+}
+
+#[test]
+fn cancelling_a_parked_dedicated_root_does_not_retain_the_test_scheduler() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let weak = Arc::downgrade(&scheduler);
+    let task = scheduler.background().spawn_dedicated(|_| async {
+        let value = Rc::new(42);
+        future::pending::<()>().await;
+        *value
+    });
+    scheduler.run();
+    drop(task);
+    drop(scheduler);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]

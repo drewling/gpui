@@ -10,11 +10,12 @@ if it remains parked on an external wake source.
 
 Replace `Scheduler::spawn_dedicated` and `Scheduler::spawn_dedicated_with`
 with `Scheduler::start_dedicated_session`. Allocate a fresh session ID and
-call `DedicatedExecutor::start_thread(self, session_id, options, initialize)`
+call `DedicatedExecutor::start_thread(self, session_id, options)`
 instead of the free `spawn_dedicated_thread` helpers.
-For a custom queue, use `DedicatedExecutor::from_dispatch` to enqueue
-runnables without blocking. Drain them on the session thread while any
-submitted future can still wake.
+For a custom queue, use `DedicatedExecutor::from_dispatch(session_id, dispatch)`
+to enqueue runnables without blocking. Run and drop them on the same session
+thread. Keep draining the queue while any submitted future can still wake.
+Dropping a worker startup callback before it runs cancels the queued work.
 
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs now require `Send` but no longer need `Sync`.

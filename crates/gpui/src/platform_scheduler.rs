@@ -2,8 +2,8 @@ use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler,
-    SessionId, ThreadPriority, Timer,
+    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Scheduler, SessionId,
+    ThreadPriority, Timer,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
@@ -171,13 +171,9 @@ impl Scheduler for PlatformScheduler {
         self.clock.clone()
     }
 
-    fn start_dedicated_session(
-        self: Arc<Self>,
-        options: DedicatedOptions,
-        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
-    ) -> DedicatedExecutor {
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor {
         let session_id = self.next_session_id();
-        DedicatedExecutor::start_thread(self, session_id, options, initialize)
+        DedicatedExecutor::start_thread(self, session_id, options)
     }
 }
 
@@ -205,6 +201,7 @@ mod tests {
     #[derive(Default)]
     struct SmokeDispatcher {
         expected_priority: ThreadPriority,
+        delayed_start: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
         idle: parking_lot::Mutex<Option<(RunnableVariant, Option<Duration>)>>,
     }
 
@@ -246,6 +243,10 @@ mod tests {
             body: Box<dyn FnOnce() + Send>,
         ) -> anyhow::Result<()> {
             assert_eq!(priority, self.expected_priority);
+            if let Some(delayed) = &self.delayed_start {
+                delayed.send(body).unwrap();
+                return Ok(());
+            }
             std::thread::Builder::new().name(name).spawn(body)?;
             Ok(())
         }
@@ -375,6 +376,46 @@ mod tests {
         release.send(()).unwrap();
         futures::executor::block_on(active);
         assert_eq!(futures::executor::block_on(queued.fallible()), Some(42));
+    }
+
+    fn delayed_worker() -> (
+        BackgroundExecutor,
+        std::sync::mpsc::Receiver<Box<dyn FnOnce() + Send>>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(SmokeDispatcher {
+            delayed_start: Some(sender),
+            ..Default::default()
+        });
+        let background = BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher)));
+        (background, receiver)
+    }
+
+    #[test]
+    fn discarded_worker_start_cancels_the_submitted_task() {
+        use futures::FutureExt;
+        let (background, receiver) = delayed_worker();
+        let task = background.spawn_dedicated(|_| async { 42 });
+        assert!(!task.is_ready());
+        drop(receiver.try_recv().unwrap());
+        assert_eq!(task.fallible().now_or_never(), Some(None));
+    }
+
+    #[test]
+    fn cancelling_before_worker_start_skips_the_local_future_factory() {
+        let (background, receiver) = delayed_worker();
+        let (called, calls) = std::sync::mpsc::channel();
+        let task = background.spawn_dedicated(move |_| {
+            called.send(()).unwrap();
+            async {}
+        });
+        let start = receiver.try_recv().unwrap();
+        drop(task);
+        start();
+        assert_eq!(
+            calls.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     }
 
     #[test]
