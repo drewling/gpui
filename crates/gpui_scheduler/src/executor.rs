@@ -311,25 +311,19 @@ impl DedicatedBuilder {
         Fut::Output: Send + 'static,
     {
         let executor = self.scheduler.clone().start_dedicated_session(self.options);
+        // A simulated session lives in the scheduler's own queue. Retaining
+        // the scheduler there would form a cycle before the first poll.
+        let weak = Arc::downgrade(&self.scheduler);
+        let scheduler = self.scheduler.as_test().is_none().then_some(self.scheduler);
         let session_id = executor.session_id;
-        if self.scheduler.as_test().is_some() {
-            // Simulated sessions already run on the submitting thread. Use the
-            // local queue for the root and children: their destructors cannot
-            // use the late-wake fallback for Send submissions.
-            let scheduler = Arc::downgrade(&self.scheduler);
-            return LocalExecutor::for_session(self.scheduler, session_id).spawn(async move {
-                let scheduler = scheduler
-                    .upgrade()
-                    .expect("test scheduler is polling its queue");
-                f(LocalExecutor::for_session(scheduler, session_id)).await
-            });
-        }
         let location = Location::caller();
         let dispatch = executor.dispatch.clone();
         executor.spawn(async move {
-            let local = LocalExecutor::new(session_id, self.scheduler, move |runnable| {
-                dispatch(runnable)
-            });
+            let scheduler = scheduler
+                .or_else(|| weak.upgrade())
+                .expect("test scheduler is polling its queue");
+            let local =
+                LocalExecutor::new(session_id, scheduler, move |runnable| dispatch(runnable));
             thread_bound(f(local), location).await
         })
     }

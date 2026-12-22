@@ -763,18 +763,6 @@ impl Scheduler for TestScheduler {
         crate::DedicatedExecutor::from_dispatch(session_id, move |runnable| {
             if let Some(scheduler) = weak_scheduler.upgrade() {
                 scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal);
-                return;
-            }
-            // After teardown there is no test loop to drain cancellations.
-            // Only Send submissions use this queue; their destructors must
-            // not re-enter the wake source while it still holds a lock.
-            cfg_select! {
-                target_family = "wasm" => {
-                    wasm_bindgen_futures::spawn_local(async move { drop(runnable) });
-                }
-                _ => {
-                    blocking::unblock(move || drop(runnable)).detach();
-                }
             }
         })
     }

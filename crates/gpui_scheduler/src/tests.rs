@@ -246,27 +246,31 @@ fn detached_submission_outlives_executor_and_does_not_run_inside_wake() {
 }
 
 #[test]
-#[cfg(not(target_family = "wasm"))]
-fn dedicated_wake_after_test_scheduler_teardown_does_not_destroy_inline() {
+fn late_dedicated_wake_does_not_offload_nested_local_cancellation() {
     let scheduler = Arc::new(TestScheduler::new(Default::default()));
     let dedicated = scheduler.background().dedicated().executor();
     let (wake, wait) = oneshot::channel::<()>();
     let (notify, dropped) = std::sync::mpsc::channel();
+    let root = scheduler.background().spawn_dedicated(move |_| async move {
+        let value = Rc::new(42);
+        let _guard = std::mem::DropGuard::new(notify, |tx| {
+            let _ = tx.send(std::thread::current().id());
+        });
+        future::pending::<()>().await;
+        *value
+    });
     dedicated
         .spawn(async move {
-            let _guard = std::mem::DropGuard::new(notify, |tx| {
-                let _ = tx.send(std::thread::current().id());
-            });
-            wait.await.unwrap();
+            let _root = root;
+            let _ = wait.await;
         })
         .detach();
     scheduler.run();
+    scheduler.drain_tasks();
+    scheduler.end_test();
     drop(scheduler);
-    wake.send(()).unwrap();
-    assert_ne!(
-        dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
-        std::thread::current().id()
-    );
+    let _ = wake.send(());
+    assert_eq!(dropped.try_recv().unwrap(), std::thread::current().id());
 }
 
 #[test]
@@ -306,6 +310,18 @@ fn unreachable_detached_submission_releases_its_executor() {
     scheduler.run();
     drop(dedicated);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn dedicated_root_panics_reach_the_awaiter() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let task = scheduler.background().spawn_dedicated(|_| async {
+        panic!("dedicated root");
+    });
+    scheduler.run();
+    let panic =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.now_or_never())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"dedicated root"));
 }
 
 #[test]

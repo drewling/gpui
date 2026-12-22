@@ -34,8 +34,5 @@ web-time.workspace = true
 [dev-dependencies]
 flume.workspace = true
 
-[target.'cfg(target_family = "wasm")'.dependencies]
-wasm-bindgen-futures.workspace = true
-
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 blocking.workspace = true

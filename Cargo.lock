@@ -2571,7 +2571,6 @@ dependencies = [
  "futures",
  "parking_lot 0.13.0",
  "rand 0.9.5",
- "wasm-bindgen-futures",
  "web-time",
 ]
 
