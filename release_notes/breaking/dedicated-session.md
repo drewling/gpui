@@ -1,22 +1,25 @@
-gpui_scheduler: `DedicatedExecutor` now submits directly to the session queue.
-[Update custom schedulers](#migration) to start a session rather than spawning
-a root task.
+gpui_scheduler: Dropping a `DedicatedExecutor` no longer cancels submitted
+work. [Migrate cancellation and custom schedulers](#migration).
 
 ## Start a dedicated session
+
+Keep the `Task` handles and drop them to cancel individual submissions.
+Queued and parked work can now finish after the executor is dropped.
+Detached work runs independently and can keep the worker alive indefinitely
+if it remains parked on an external wake source.
 
 Replace `Scheduler::spawn_dedicated` and `Scheduler::spawn_dedicated_with`
 with `Scheduler::start_dedicated_session`. Allocate a fresh session ID and
 call `DedicatedExecutor::start_thread(self, session_id, options, initialize)`
 instead of the free `spawn_dedicated_thread` helpers.
 For a custom queue, use `DedicatedExecutor::from_dispatch` to enqueue
-`SessionRunnable`s. Call `run()` on the session thread, even during shutdown,
-so cancelled futures are destroyed there rather than inside a wake callback.
+runnables without blocking. Drain them on the session thread while any
+submitted future can still wake.
 
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs now require `Send` but no longer need `Sync`.
-Dropping a reusable executor schedules cleanup of parked work without
-waiting for another wake. Panics from submitted futures propagate to their
-awaiters rather than stopping the session.
+Panics from submitted futures propagate to their awaiters rather than
+stopping the session.
 
 `Task::downcast` has been removed. Dedicated tasks return their concrete
 output directly. If you explicitly boxed a result as `dyn Any + Send + Sync`,

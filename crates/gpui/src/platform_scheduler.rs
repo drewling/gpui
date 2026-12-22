@@ -339,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_shutdown_destroys_parked_work_on_the_worker() {
+    fn cancelling_parked_work_after_executor_drop_runs_cleanup_on_the_worker() {
         let background = background_executor(ThreadPriority::Normal);
         let dedicated = background.dedicated().executor();
         let (notify, dropped) = std::sync::mpsc::channel();
@@ -352,15 +352,15 @@ mod tests {
         let worker =
             futures::executor::block_on(dedicated.spawn(async { std::thread::current().id() }));
         drop(dedicated);
+        drop(parked);
         assert_eq!(
             dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
             worker
         );
-        assert_eq!(futures::executor::block_on(parked.fallible()), None);
     }
 
     #[test]
-    fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
+    fn dropping_a_dedicated_executor_preserves_the_queue_behind_an_active_poll() {
         let background = background_executor(ThreadPriority::Normal);
         let dedicated = background.dedicated().executor();
         let (entered, started) = std::sync::mpsc::channel();
@@ -374,7 +374,7 @@ mod tests {
         drop(dedicated);
         release.send(()).unwrap();
         futures::executor::block_on(active);
-        assert_eq!(futures::executor::block_on(queued.fallible()), None);
+        assert_eq!(futures::executor::block_on(queued.fallible()), Some(42));
     }
 
     #[test]

@@ -609,36 +609,6 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
     }
 }
 
-impl TestScheduler {
-    fn enqueue_local(&self, session_id: SessionId, runnable: crate::SessionRunnable) {
-        assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
-            let start_ix = state
-                .runnables
-                .iter()
-                .rposition(|task| task.session_id == Some(session_id))
-                .map_or(0, |ix| ix + 1);
-            self.rng
-                .lock()
-                .random_range(start_ix..=state.runnables.len())
-        } else {
-            state.runnables.len()
-        };
-        state.runnables.insert(
-            ix,
-            ScheduledRunnable {
-                session_id: Some(session_id),
-                priority: Priority::default(),
-                runnable,
-            },
-        );
-        state.unparked = true;
-        drop(state);
-        self.thread.unpark();
-    }
-}
-
 impl Scheduler for TestScheduler {
     fn is_main_thread(&self) -> bool {
         self.is_main_thread()
@@ -671,7 +641,31 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        self.enqueue_local(session_id, crate::SessionRunnable::independent(runnable));
+        assert_correct_thread(&self.thread, &self.state);
+        let mut state = self.state.lock();
+        let ix = if state.randomize_order {
+            let start_ix = state
+                .runnables
+                .iter()
+                .rposition(|task| task.session_id == Some(session_id))
+                .map_or(0, |ix| ix + 1);
+            self.rng
+                .lock()
+                .random_range(start_ix..=state.runnables.len())
+        } else {
+            state.runnables.len()
+        };
+        state.runnables.insert(
+            ix,
+            ScheduledRunnable {
+                session_id: Some(session_id),
+                priority: Priority::default(),
+                runnable,
+            },
+        );
+        state.unparked = true;
+        drop(state);
+        self.thread.unpark();
     }
 
     fn schedule_background_with_priority(
@@ -691,7 +685,7 @@ impl Scheduler for TestScheduler {
             ScheduledRunnable {
                 session_id: None,
                 priority,
-                runnable: crate::SessionRunnable::independent(runnable),
+                runnable,
             },
         );
         state.unparked = true;
@@ -771,8 +765,14 @@ impl Scheduler for TestScheduler {
         initialize(spawner);
         crate::DedicatedExecutor::from_dispatch(move |runnable| {
             if let Some(scheduler) = weak_scheduler.upgrade() {
-                scheduler.enqueue_local(session_id, runnable);
+                scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal);
+                return;
             }
+            // After teardown there is no test loop to drain cancellations.
+            // Only Send submissions use this queue; their destructors must
+            // not re-enter the wake source while it still holds a lock.
+            #[cfg(not(target_family = "wasm"))]
+            blocking::unblock(move || drop(runnable)).detach();
         })
     }
 
@@ -821,7 +821,7 @@ enum StepFilter {
 struct ScheduledRunnable {
     session_id: Option<SessionId>,
     priority: Priority,
-    runnable: crate::SessionRunnable,
+    runnable: Runnable<RunnableMeta>,
 }
 
 impl ScheduledRunnable {

@@ -204,11 +204,11 @@ fn dedicated_executor_submits_each_task_directly_to_its_session() {
     assert!(!second.is_ready());
     drop(dedicated);
     scheduler.run();
-    assert_eq!(second.fallible().now_or_never(), Some(None));
+    assert_eq!(second.fallible().now_or_never(), Some(Some(2)));
 }
 
 #[test]
-fn dedicated_shutdown_defers_cleanup_until_after_wake() {
+fn detached_submission_outlives_executor_and_does_not_run_inside_wake() {
     struct Unregister {
         lock: Arc<std::sync::Mutex<()>>,
         result: std::sync::mpsc::Sender<bool>,
@@ -233,7 +233,6 @@ fn dedicated_shutdown_defers_cleanup_until_after_wake() {
         .spawn(async move {
             let _unregister = unregister;
             wait.await.unwrap();
-            panic!("resumed after session shutdown");
         })
         .detach();
     scheduler.run();
@@ -244,6 +243,30 @@ fn dedicated_shutdown_defers_cleanup_until_after_wake() {
     }
     scheduler.run();
     assert!(cleanup.try_recv().unwrap(), "cleanup ran inside wake");
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn dedicated_wake_after_test_scheduler_teardown_does_not_destroy_inline() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    let (wake, wait) = oneshot::channel::<()>();
+    let (notify, dropped) = std::sync::mpsc::channel();
+    dedicated
+        .spawn(async move {
+            let _guard = std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            });
+            wait.await.unwrap();
+        })
+        .detach();
+    scheduler.run();
+    drop(scheduler);
+    wake.send(()).unwrap();
+    assert_ne!(
+        dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+        std::thread::current().id()
+    );
 }
 
 #[test]
@@ -260,21 +283,27 @@ fn dedicated_dispatch_lives_until_cleanup_not_until_the_last_waker() {
     let stale = rx.now_or_never().unwrap().unwrap();
     drop(dedicated);
     assert!(!queue.is_disconnected());
+    drop(task);
     queue.try_recv().unwrap().run();
     assert!(queue.is_disconnected());
     stale.wake();
-    assert_eq!(task.fallible().now_or_never(), Some(None));
 }
 
 #[test]
-fn dedicated_shutdown_cleans_up_without_an_external_wake() {
+fn unreachable_detached_submission_releases_its_executor() {
     let scheduler = Arc::new(TestScheduler::new(Default::default()));
-    let dedicated = scheduler.background().dedicated().executor();
-    let task = dedicated.spawn(future::pending::<()>());
+    let dedicated = Arc::new(scheduler.background().dedicated().executor());
+    let weak = Arc::downgrade(&dedicated);
+    let captured = dedicated.clone();
+    dedicated
+        .spawn(async move {
+            let _keep_alive = captured;
+            future::pending::<()>().await;
+        })
+        .detach();
     scheduler.run();
     drop(dedicated);
-    scheduler.run();
-    assert_eq!(task.fallible().now_or_never(), Some(None));
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -291,19 +320,19 @@ fn panicking_dedicated_submission_does_not_stop_session_cleanup() {
 }
 
 #[test]
-fn dropped_dedicated_executor_does_not_resume_parked_work() {
+fn parked_submission_resumes_after_executor_drop() {
     let scheduler = Arc::new(TestScheduler::new(Default::default()));
     let dedicated = scheduler.background().dedicated().executor();
     let (wake, wait) = oneshot::channel::<()>();
     let task = dedicated.spawn(async move {
         wait.await.unwrap();
-        panic!("resumed after session shutdown");
+        42
     });
     scheduler.run();
     drop(dedicated);
     wake.send(()).unwrap();
     scheduler.run();
-    assert_eq!(task.fallible().now_or_never(), Some(None));
+    assert_eq!(task.fallible().now_or_never(), Some(Some(42)));
 }
 
 #[test]
