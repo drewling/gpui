@@ -313,28 +313,54 @@ fn unreachable_detached_submission_releases_its_executor() {
 }
 
 #[test]
-fn dedicated_root_panics_reach_the_awaiter() {
-    let scheduler = Arc::new(TestScheduler::new(Default::default()));
-    let task = scheduler.background().spawn_dedicated(|_| async {
-        panic!("dedicated root");
+#[should_panic(expected = "dedicated root")]
+fn detached_dedicated_root_panics_fail_the_test() {
+    TestScheduler::once(async |scheduler| {
+        scheduler
+            .background()
+            .spawn_dedicated(|_| async {
+                panic!("dedicated root");
+            })
+            .detach();
     });
-    scheduler.run();
-    let panic =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.now_or_never())).unwrap_err();
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"dedicated root"));
 }
 
 #[test]
-fn panicking_dedicated_submission_does_not_stop_session_cleanup() {
-    let scheduler = Arc::new(TestScheduler::new(Default::default()));
-    let dedicated = scheduler.background().dedicated().executor();
+#[should_panic(expected = "detached submission")]
+fn detached_dedicated_submission_panics_fail_the_test() {
+    TestScheduler::once(async |scheduler| {
+        let dedicated = scheduler.background().dedicated().executor();
+        dedicated
+            .spawn(async { panic!("detached submission") })
+            .detach();
+    });
+}
+
+#[test]
+#[should_panic(expected = "unobserved submission")]
+fn simulated_dedicated_panics_fail_before_late_detach() {
+    TestScheduler::once(async |scheduler| {
+        let dedicated = scheduler.background().dedicated().executor();
+        let task = dedicated.spawn(async { panic!("unobserved submission") });
+        scheduler.run();
+        task.detach();
+    });
+}
+
+#[test]
+fn custom_dedicated_queue_propagates_panics_to_the_awaiter() {
+    let (sender, queue) = flume::unbounded();
+    let dedicated = DedicatedExecutor::from_dispatch(SessionId::new(0), move |entry| {
+        sender.send(entry).unwrap()
+    });
     let failed = dedicated.spawn(async { panic!("failed submission") });
     let next = dedicated.spawn(async { 42 });
-    scheduler.run();
+    queue.try_recv().unwrap().run();
+    queue.try_recv().unwrap().run();
     assert_eq!(next.now_or_never(), Some(42));
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failed.now_or_never())).is_err()
-    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| failed.now_or_never()))
+        .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"failed submission"));
 }
 
 #[test]

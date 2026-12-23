@@ -760,7 +760,7 @@ impl Scheduler for TestScheduler {
     ) -> crate::DedicatedExecutor {
         let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
-        crate::DedicatedExecutor::from_dispatch(session_id, move |runnable| {
+        crate::DedicatedExecutor::simulated(session_id, move |runnable| {
             if let Some(scheduler) = weak_scheduler.upgrade() {
                 scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal);
             }

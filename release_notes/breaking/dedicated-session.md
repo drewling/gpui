@@ -23,8 +23,9 @@ Remove it from your dependency features. `gpui_platform_web` still uses
 
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs now require `Send` but no longer need `Sync`.
-Panics from submitted futures propagate to their awaiters rather than
-stopping the session.
+On real workers, panics propagate to the task's awaiter rather than stopping
+the session. Under `TestScheduler`, panics unwind the scheduler so detached
+tasks cannot silently swallow failed assertions.
 
 `Task::downcast` has been removed. Dedicated tasks return their concrete
 output directly. If you explicitly boxed a result as `dyn Any + Send + Sync`,

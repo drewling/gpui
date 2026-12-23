@@ -495,6 +495,12 @@ impl BackgroundExecutor {
 pub struct DedicatedExecutor {
     session_id: SessionId,
     dispatch: Arc<dyn Fn(Runnable<RunnableMeta>) + Send + Sync>,
+    panic_target: PanicTarget,
+}
+
+enum PanicTarget {
+    Awaiter,
+    TestScheduler,
 }
 
 impl DedicatedExecutor {
@@ -517,6 +523,17 @@ impl DedicatedExecutor {
         Self {
             session_id,
             dispatch: Arc::new(dispatch),
+            panic_target: PanicTarget::Awaiter,
+        }
+    }
+
+    pub(crate) fn simulated(
+        session_id: SessionId,
+        dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            panic_target: PanicTarget::TestScheduler,
+            ..Self::from_dispatch(session_id, dispatch)
         }
     }
 
@@ -551,8 +568,9 @@ impl DedicatedExecutor {
     ///
     /// The returned task has the usual semantics: dropping it cancels the
     /// future, `.await`ing it yields the output, `.detach()`ing it lets it
-    /// run independently of both handles. A panic propagates to
-    /// the task's awaiter instead of terminating the session thread.
+    /// run independently of both handles. Worker panics propagate to the
+    /// task's awaiter. Under [`crate::TestScheduler`], panics unwind the
+    /// scheduler itself so assertions in detached tasks fail the test.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
     where
@@ -571,7 +589,10 @@ impl DedicatedExecutor {
         };
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
-            .propagate_panic(true)
+            .propagate_panic(match self.panic_target {
+                PanicTarget::Awaiter => true,
+                PanicTarget::TestScheduler => false,
+            })
             .spawn(
                 move |_| async move {
                     let _destination = destination;
