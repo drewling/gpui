@@ -483,6 +483,35 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_parked_non_send_root_drops_it_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let (wake, wait) = oneshot::channel::<()>();
+        let (parked, started) = std::sync::mpsc::channel();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let root = background.spawn_dedicated(move |local| async move {
+            let guard = std::rc::Rc::new(std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            }));
+            // This child can only run once the root has returned Pending.
+            local
+                .spawn(async move {
+                    parked.send(std::thread::current().id()).unwrap();
+                })
+                .detach();
+            let _ = wait.await;
+            drop(guard);
+        });
+        let worker = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+        drop(root);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+        drop(wake);
+    }
+
+    #[test]
     fn spawn_dedicated_dropping_task_cancels_future() {
         use parking_lot::Mutex;
         use std::sync::mpsc;
