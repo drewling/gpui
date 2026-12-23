@@ -39,6 +39,7 @@ use futures::StreamExt as _;
 use gpui_scheduler::{TestScheduler, TestSchedulerConfig};
 use proptest::prelude::{Just, Strategy, any};
 use std::{
+    mem,
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
     sync::Arc,
@@ -50,6 +51,11 @@ pub(crate) fn default_seed() -> u64 {
 
 pub(crate) fn new_scheduler(seed: u64) -> Arc<TestScheduler> {
     Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)))
+}
+
+/// Reclaims outstanding tasks even if the test panics before its own teardown.
+fn reclaim_tasks_on_exit(scheduler: &Arc<TestScheduler>) -> impl Drop + use<> {
+    mem::DropGuard::new(scheduler.clone(), |scheduler| scheduler.drain_tasks())
 }
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed
@@ -99,6 +105,7 @@ pub fn run_test_once<R>(
     init_logger();
     let result = panic::catch_unwind(|| {
         let scheduler = new_scheduler(seed);
+        let _teardown = reclaim_tasks_on_exit(&scheduler);
         let res = test_fn(scheduler.clone());
         scheduler.end_test();
         res
@@ -131,6 +138,7 @@ pub fn run_test(
             }
             let result = panic::catch_unwind(|| {
                 let scheduler = new_scheduler(seed);
+                let _teardown = reclaim_tasks_on_exit(&scheduler);
                 test_fn(scheduler.clone(), seed);
                 scheduler.end_test();
             });
@@ -203,4 +211,56 @@ pub fn observe<T: 'static>(entity: &Entity<T>, cx: &mut TestAppContext) -> Obser
         })
     });
     Observation::new(rx, subscription)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::oneshot;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn failing_tests_reclaim_parked_tasks() {
+        thread_local! {
+            static WAKE: RefCell<Option<oneshot::Sender<()>>> = const { RefCell::new(None) };
+            static RESOURCE: RefCell<std::rc::Weak<()>> = const { RefCell::new(std::rc::Weak::new()) };
+        }
+
+        // The task owns an executor, so only teardown can break the cycle.
+        fn park_and_fail(scheduler: Arc<TestScheduler>) {
+            let (wake, woken) = oneshot::channel::<()>();
+            let resource = Rc::new(());
+            RESOURCE.set(Rc::downgrade(&resource));
+            WAKE.set(Some(wake));
+            let executor = scheduler.foreground();
+            scheduler
+                .foreground()
+                .spawn(async move {
+                    woken.await.ok();
+                    drop((resource, executor));
+                })
+                .detach();
+            scheduler.run();
+            assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_some()));
+            panic!("expected test failure");
+        }
+
+        let runs: [fn(); 2] = [
+            || {
+                run_test(
+                    1,
+                    &[],
+                    0,
+                    &mut |scheduler, _| park_and_fail(scheduler),
+                    None,
+                )
+            },
+            || run_test_once(0, Box::new(park_and_fail)),
+        ];
+        for run in runs {
+            panic::catch_unwind(run).unwrap_err();
+            assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_none()));
+            assert!(WAKE.take().unwrap().send(()).is_err());
+        }
+    }
 }

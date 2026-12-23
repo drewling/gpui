@@ -27,6 +27,7 @@ wasm-threads = []
 async-task.workspace = true
 backtrace.workspace = true
 futures.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 web-time.workspace = true

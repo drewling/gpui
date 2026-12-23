@@ -1,10 +1,11 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, TestClock, ThreadPriority, Timer,
+    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::discard_local,
 };
-use async_task::Runnable;
+use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
 use futures::channel::oneshot;
+use indexmap::IndexMap;
 use parking_lot::{Mutex, MutexGuard};
 use rand::{
     distr::{StandardUniform, uniform::SampleRange, uniform::SampleUniform},
@@ -77,6 +78,9 @@ impl TestScheduler {
 
     fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
         let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)));
+        // Parked tasks can own the scheduler, so dropping it isn't enough.
+        // Declared first to run after the test future is gone, even on unwind.
+        let _teardown = mem::DropGuard::new(scheduler.clone(), |scheduler| scheduler.drain_tasks());
         let output = std::cell::Cell::new(None);
         let future = f(scheduler.clone());
         let future = async {
@@ -159,6 +163,7 @@ impl TestScheduler {
             state: Arc::new(Mutex::new(SchedulerState {
                 runnables: VecDeque::new(),
                 timers: Vec::new(),
+                parked: IndexMap::new(),
                 blocked_sessions: Vec::new(),
                 randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
@@ -180,7 +185,15 @@ impl TestScheduler {
         }
     }
 
+    /// Ends the test: cancels all outstanding tasks, including those parked on
+    /// a wake source outside the scheduler, then panics if the scheduler saw
+    /// nondeterministic activity. Call this on the thread that ran the test.
+    ///
+    /// [`Self::once`], [`Self::many`] and dropping the scheduler also cancel
+    /// outstanding tasks. Tasks that hold an executor keep the scheduler alive,
+    /// so dropping your own handle to it may not be enough.
     pub fn end_test(&self) {
+        self.drain_tasks();
         let mut state = self.state.lock();
         if let Some((message, backtrace)) = &state.non_determinism_error {
             if cfg!(miri) {
@@ -423,33 +436,74 @@ impl TestScheduler {
             let is_foreground = runnable.session_id.is_some();
             let was_main_thread = self.state.lock().is_main_thread;
             self.state.lock().is_main_thread = is_foreground;
-            runnable.run();
-            self.state.lock().is_main_thread = was_main_thread;
+            // Restore on unwind too: teardown still runs destructors after a panic.
+            let _restore = mem::DropGuard::new(&self.state, |state| {
+                state.lock().is_main_thread = was_main_thread;
+            });
+            self.run_and_track(runnable.runnable);
             return true;
         }
 
         false
     }
 
-    /// Drops all runnable tasks from the scheduler.
+    /// Runs a task and remembers it if it parks, so that teardown can reach it
+    /// even when only a producer outside the scheduler can wake it.
+    fn run_and_track(&self, runnable: Runnable<RunnableMeta>) {
+        let key = runnable.waker().data().addr();
+        let waker = runnable.weak_waker();
+        self.state.lock().parked.swap_remove(&key);
+        runnable.run();
+
+        // Finished tasks and those that nothing can wake no longer upgrade.
+        // Check without the lock, since dropping a waker can schedule its task.
+        let can_wake = waker.upgrade().is_some();
+        if can_wake {
+            self.state.lock().parked.insert(key, waker);
+        }
+    }
+
+    /// Cancels all outstanding tasks without polling them, whether they are
+    /// queued or parked on a wake source outside the scheduler.
     ///
-    /// This is used by the leak detector to ensure that all tasks have been dropped as tasks may keep entities alive otherwise.
-    /// Why do we even have tasks left when tests finish you may ask. The reason for that is simple, the scheduler itself is the executor and it retains the scheduled runnables.
-    /// A lot of tasks, including every foreground task contain an executor handle that keeps the test scheduler alive, causing a reference cycle, thus the need for this function right now.
+    /// This is public only for the code that GPUI's test macros generate. Use
+    /// [`Self::end_test`] to end a test yourself.
+    ///
+    /// Call this on the thread that ran the test and outside of any task. Tasks
+    /// often hold entities and executor handles, which keep the scheduler alive.
+    /// Waking a cancelled task later has no effect. On any other thread, this
+    /// leaves parked tasks alone and leaks queued local ones, since local
+    /// futures can't be dropped there.
+    #[doc(hidden)]
     pub fn drain_tasks(&self) {
-        // dropping runnables may reschedule tasks
-        // due to drop impls with executors in them
-        // so drop until we reach a fixpoint
+        let on_scheduler_thread = thread::current().id() == self.thread.id();
+        // Destructors may spawn or wake tasks, so repeat until nothing is left.
         loop {
             let mut state = self.state.lock();
-            if state.runnables.is_empty() && state.timers.is_empty() {
+            let runnables = mem::take(&mut state.runnables);
+            let timers = mem::take(&mut state.timers);
+            let parked = if on_scheduler_thread {
+                mem::take(&mut state.parked)
+            } else {
+                IndexMap::new()
+            };
+            drop(state);
+            if runnables.is_empty() && timers.is_empty() && parked.is_empty() {
                 break;
             }
-            let runnables = std::mem::take(&mut state.runnables);
-            let timers = std::mem::take(&mut state.timers);
-            drop(state);
             drop(timers);
-            drop(runnables);
+            for scheduled in runnables {
+                match scheduled.session_id {
+                    Some(_) => discard_local(scheduled.runnable, self.thread.id()),
+                    None => drop(scheduled.runnable),
+                }
+            }
+            // Waking a task queues it, and the next iteration drops the queue.
+            for waker in parked.into_values() {
+                if let Some(waker) = waker.upgrade() {
+                    waker.wake();
+                }
+            }
         }
     }
 
@@ -581,6 +635,12 @@ impl TestScheduler {
                 "Parking forbidden. Re-run with {PENDING_TRACES_VAR_NAME}=1 to show pending traces"
             );
         }
+    }
+}
+
+impl Drop for TestScheduler {
+    fn drop(&mut self) {
+        self.drain_tasks();
     }
 }
 
@@ -760,9 +820,13 @@ impl Scheduler for TestScheduler {
     ) -> crate::DedicatedExecutor {
         let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
+        let thread = self.thread.id();
         crate::DedicatedExecutor::simulated(session_id, move |runnable| {
-            if let Some(scheduler) = weak_scheduler.upgrade() {
-                scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal);
+            match weak_scheduler.upgrade() {
+                Some(scheduler) => {
+                    scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal)
+                }
+                None => discard_local(runnable, thread),
             }
         })
     }
@@ -815,12 +879,6 @@ struct ScheduledRunnable {
     runnable: Runnable<RunnableMeta>,
 }
 
-impl ScheduledRunnable {
-    fn run(self) {
-        self.runnable.run();
-    }
-}
-
 struct ScheduledTimer {
     expiration: Instant,
     _notify: oneshot::Sender<()>,
@@ -839,6 +897,10 @@ struct BlockingTasks {
 struct SchedulerState {
     runnables: VecDeque<ScheduledRunnable>,
     timers: Vec<ScheduledTimer>,
+    /// Tasks whose last poll was pending, keyed by the address of the task.
+    /// A `WeakWaker` keeps that address from being reused. Addresses vary
+    /// between runs, so this needs a map whose iteration order ignores them.
+    parked: IndexMap<usize, WeakWaker>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,

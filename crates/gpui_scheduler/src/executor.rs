@@ -37,13 +37,13 @@ impl LocalExecutor {
     /// Routes local tasks through the scheduler's queue for an existing session.
     pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
         let weak = Arc::downgrade(&scheduler);
+        let thread = thread::current().id();
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(move |runnable, policy| {
-                if let Some(scheduler) = weak.upgrade() {
-                    scheduler.schedule_local(session_id, runnable, policy);
-                }
+            dispatch: Arc::new(move |runnable, policy| match weak.upgrade() {
+                Some(scheduler) => scheduler.schedule_local(session_id, runnable, policy),
+                None => discard_local(runnable, thread),
             }),
             not_send: PhantomData,
         }
@@ -727,6 +727,18 @@ impl<T> Future for Task<T> {
             TaskState::Ready(val) => Poll::Ready(val.take().unwrap()),
             TaskState::Spawned(task) => Pin::new(task).poll(cx),
         }
+    }
+}
+
+/// Discards a runnable that can no longer run on `thread`, its session's thread.
+///
+/// Its future may be thread-bound, and dropping such a future elsewhere aborts
+/// the process. A late wake can end up here on any thread, so leak it there.
+pub(crate) fn discard_local(runnable: Runnable<RunnableMeta>, thread: ThreadId) {
+    if thread::current().id() == thread {
+        drop(runnable);
+    } else {
+        std::mem::forget(runnable);
     }
 }
 

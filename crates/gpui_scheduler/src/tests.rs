@@ -10,6 +10,7 @@ use futures::{
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashSet},
+    mem,
     pin::Pin,
     rc::Rc,
     sync::{
@@ -1427,3 +1428,448 @@ fn test_spawn_dedicated_detached_child_runs_after_root_completes() {
 // The production smoke test for `spawn_dedicated` lives in the `gpui` crate
 // alongside `PlatformScheduler`, which is the real production implementation
 // of the `Scheduler` trait. See `crates/gpui/src/platform_scheduler.rs`.
+
+/// Records where a parked future was destroyed, and whether that happened
+/// inside a wake whose caller holds `producer_lock`.
+struct DropProbe {
+    producer_lock: Arc<parking_lot::Mutex<()>>,
+    drops: Arc<parking_lot::Mutex<Vec<DropRecord>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DropRecord {
+    thread: std::thread::ThreadId,
+    inside_wake: bool,
+}
+
+impl DropProbe {
+    fn new() -> Self {
+        Self {
+            producer_lock: Arc::default(),
+            drops: Arc::default(),
+        }
+    }
+
+    fn share(&self) -> Self {
+        Self {
+            producer_lock: self.producer_lock.clone(),
+            drops: self.drops.clone(),
+        }
+    }
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        let inside_wake = self.producer_lock.try_lock().is_none();
+        self.drops.lock().push(DropRecord {
+            thread: std::thread::current().id(),
+            inside_wake,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OuterTask {
+    Foreground,
+    SendLocal,
+    Background,
+    Blocking,
+    Dedicated,
+    DedicatedExecutor,
+}
+
+impl OuterTask {
+    const ALL: [Self; 6] = [
+        Self::Foreground,
+        Self::SendLocal,
+        Self::Background,
+        Self::Blocking,
+        Self::Dedicated,
+        Self::DedicatedExecutor,
+    ];
+
+    fn spawn_detached(
+        self,
+        scheduler: &Arc<TestScheduler>,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<DedicatedExecutor> {
+        match self {
+            Self::Foreground => scheduler.foreground().spawn(future).detach(),
+            Self::SendLocal => scheduler.foreground().to_send().spawn(future).detach(),
+            // `spawn_blocking` work cannot park, so it submits work that can.
+            Self::Blocking => {
+                let background = scheduler.background();
+                scheduler
+                    .background()
+                    .spawn_blocking(move || background.spawn(future).detach())
+                    .detach();
+            }
+            Self::Background => scheduler.background().spawn(future).detach(),
+            Self::Dedicated => scheduler
+                .background()
+                .spawn_dedicated(move |_| future)
+                .detach(),
+            Self::DedicatedExecutor => {
+                let executor = DedicatedExecutor::new(&scheduler.background());
+                executor.spawn(future).detach();
+                return Some(executor);
+            }
+        }
+        None
+    }
+}
+
+/// Parks a local future owned by a parked `outer` task. The local future holds
+/// an executor, and so the scheduler, strongly.
+fn park_nested_tasks(
+    scheduler: &Arc<TestScheduler>,
+    outer: OuterTask,
+    probe: &DropProbe,
+) -> (oneshot::Sender<()>, Option<DedicatedExecutor>) {
+    let (wake, woken) = oneshot::channel::<()>();
+    let executor = scheduler.foreground();
+    let local_probe = Rc::new(probe.share());
+    let local = scheduler.foreground().spawn(async move {
+        future::pending::<()>().await;
+        drop((local_probe, executor));
+        0i32
+    });
+    let outer_probe = probe.share();
+    let dedicated = outer.spawn_detached(scheduler, async move {
+        woken.await.ok();
+        drop(outer_probe);
+        local.await;
+    });
+    scheduler.run();
+    assert!(probe.drops.lock().is_empty());
+    (wake, dedicated)
+}
+
+#[test]
+fn teardown_reclaims_parked_tasks_before_late_wakes() {
+    for outer in OuterTask::ALL {
+        for wake_on_other_thread in [false, true] {
+            let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+            let weak_scheduler = Arc::downgrade(&scheduler);
+            let probe = DropProbe::new();
+            let (wake, dedicated) = park_nested_tasks(&scheduler, outer, &probe);
+
+            scheduler.drain_tasks();
+            let expected = [(); 2].map(|()| DropRecord {
+                thread: std::thread::current().id(),
+                inside_wake: false,
+            });
+            assert_eq!(*probe.drops.lock(), expected, "{outer:?}");
+            drop(dedicated);
+            scheduler.end_test();
+            drop(scheduler);
+            assert!(weak_scheduler.upgrade().is_none(), "{outer:?}");
+
+            let producer_lock = probe.producer_lock.clone();
+            let late_wake = move || {
+                let _guard = producer_lock.lock();
+                wake.send(()).ok();
+            };
+            if wake_on_other_thread {
+                std::thread::spawn(late_wake).join().unwrap();
+            } else {
+                late_wake();
+            }
+            assert_eq!(*probe.drops.lock(), expected, "{outer:?}");
+        }
+    }
+}
+
+#[test]
+fn every_test_exit_reclaims_parked_tasks() {
+    fn unwind(test: impl FnOnce()) {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)).unwrap_err();
+    }
+
+    let exits: [(&str, fn(&DropProbe) -> oneshot::Sender<()>); 3] = [
+        ("once", |probe| {
+            TestScheduler::once(async |scheduler| {
+                park_nested_tasks(&scheduler, OuterTask::Background, probe).0
+            })
+        }),
+        ("unwinding", |probe| {
+            let mut wake = None;
+            unwind(|| {
+                TestScheduler::once(async |scheduler| {
+                    wake = Some(park_nested_tasks(&scheduler, OuterTask::Background, probe).0);
+                    panic!("expected test failure");
+                })
+            });
+            wake.unwrap()
+        }),
+        ("end_test", |probe| {
+            let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+            let (wake, _) = park_nested_tasks(&scheduler, OuterTask::Background, probe);
+            scheduler.end_test();
+            wake
+        }),
+    ];
+    for (name, exit) in exits {
+        let probe = DropProbe::new();
+        let wake = exit(&probe);
+        assert_eq!(probe.drops.lock().len(), 2, "{name}");
+        wake.send(()).ok();
+        assert_eq!(probe.drops.lock().len(), 2, "{name}");
+    }
+}
+
+#[test]
+fn teardown_drops_work_spawned_by_destructors_without_polling_it() {
+    struct SpawnOnDrop {
+        executor: BackgroundExecutor,
+        probe: DropProbe,
+        remaining: usize,
+        polled: Arc<AtomicBool>,
+    }
+
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            if self.remaining == 0 {
+                return;
+            }
+            let next = SpawnOnDrop {
+                executor: self.executor.clone(),
+                probe: self.probe.share(),
+                remaining: self.remaining - 1,
+                polled: self.polled.clone(),
+            };
+            let polled = self.polled.clone();
+            self.executor
+                .spawn(async move {
+                    polled.store(true, SeqCst);
+                    drop(next);
+                })
+                .detach();
+        }
+    }
+
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let probe = DropProbe::new();
+    let polled = Arc::new(AtomicBool::new(false));
+    let bomb = SpawnOnDrop {
+        executor: scheduler.background(),
+        probe: probe.share(),
+        remaining: 3,
+        polled: polled.clone(),
+    };
+    let (_wake, woken) = oneshot::channel::<()>();
+    scheduler
+        .background()
+        .spawn(async move {
+            woken.await.ok();
+            drop(bomb);
+        })
+        .detach();
+    scheduler.run();
+
+    scheduler.drain_tasks();
+    assert_eq!(probe.drops.lock().len(), 4);
+    assert!(!polled.load(SeqCst));
+    assert!(!scheduler.has_pending_tasks());
+}
+
+#[test]
+fn teardown_cancels_parked_tasks_for_outside_awaiters() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let task = scheduler.background().spawn(future::pending::<()>());
+    scheduler.run();
+    scheduler.end_test();
+    assert_eq!(task.fallible().now_or_never(), Some(None));
+}
+
+#[test]
+fn teardown_cancels_parked_tasks_in_a_fixed_order() {
+    struct RecordDrop(usize, Arc<parking_lot::Mutex<Vec<usize>>>);
+    impl Drop for RecordDrop {
+        fn drop(&mut self) {
+            self.1.lock().push(self.0);
+        }
+    }
+
+    let run = || {
+        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(7)));
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut wakes = Vec::new();
+        for ix in 0..50 {
+            let (wake, mut woken) = mpsc::unbounded::<()>();
+            wakes.push(wake);
+            let record = RecordDrop(ix, order.clone());
+            scheduler
+                .background()
+                .spawn(async move {
+                    while woken.next().await.is_some() {}
+                    drop(record);
+                })
+                .detach();
+        }
+        scheduler.run();
+        // Park some tasks again, which removes and re-adds their entries.
+        for wake in wakes.iter().step_by(3) {
+            wake.unbounded_send(()).unwrap();
+        }
+        scheduler.run();
+        scheduler.drain_tasks();
+        mem::take(&mut *order.lock())
+    };
+    let first = run();
+    assert_eq!(first.len(), 50);
+    assert_eq!(first, run());
+}
+
+#[test]
+fn tracking_does_not_keep_unreachable_tasks_alive() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let probe = DropProbe::new();
+    let task_probe = probe.share();
+    // Nothing holds this task's waker once it parks.
+    scheduler
+        .foreground()
+        .spawn(async move {
+            future::pending::<()>().await;
+            drop(task_probe);
+        })
+        .detach();
+    scheduler.run();
+    assert_eq!(probe.drops.lock().len(), 1);
+}
+
+#[test]
+fn dropping_the_scheduler_reclaims_parked_tasks() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let probe = DropProbe::new();
+    let task_probe = probe.share();
+    let (wake, woken) = oneshot::channel::<()>();
+    scheduler
+        .foreground()
+        .spawn(async move {
+            woken.await.ok();
+            drop(task_probe);
+        })
+        .detach();
+    scheduler.run();
+    assert!(probe.drops.lock().is_empty());
+
+    drop(scheduler);
+    assert_eq!(probe.drops.lock().len(), 1);
+    wake.send(()).unwrap_err();
+}
+
+/// Drops the last handle to the scheduler on another thread, as background work
+/// can, while `park` has left a local task outstanding.
+fn drop_scheduler_on_another_thread(
+    park: impl FnOnce(&Arc<TestScheduler>, DropProbe),
+) -> DropProbe {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let probe = DropProbe::new();
+    park(&scheduler, probe.share());
+    let background = scheduler.background();
+    drop(scheduler);
+    // Dropping the local future there would abort the process.
+    std::thread::spawn(move || drop(background)).join().unwrap();
+    assert!(probe.drops.lock().is_empty());
+    probe
+}
+
+#[test]
+fn queued_local_task_is_not_dropped_on_another_thread() {
+    drop_scheduler_on_another_thread(|scheduler, probe| {
+        let task = scheduler.foreground().spawn(async move { drop(probe) });
+        task.detach();
+    });
+}
+
+#[test]
+fn local_task_waiting_on_a_timer_is_not_dropped_on_another_thread() {
+    drop_scheduler_on_another_thread(|scheduler, probe| {
+        let timer = scheduler.background().timer(Duration::from_secs(1));
+        let task = scheduler.foreground().spawn(async move {
+            timer.await;
+            drop(probe);
+        });
+        task.detach();
+        while scheduler.tick() {}
+    });
+}
+
+#[test]
+fn local_tasks_woken_after_the_scheduler_are_only_dropped_on_their_thread() {
+    type Spawn = fn(&Arc<TestScheduler>, DropProbe, oneshot::Receiver<()>);
+    let spawns: [Spawn; 2] = [
+        |scheduler, probe, woken| {
+            let task = scheduler.foreground().spawn(async move {
+                woken.await.ok();
+                drop(probe);
+            });
+            task.detach();
+        },
+        |scheduler, probe, woken| {
+            let task = scheduler.background().spawn_dedicated(|_| async move {
+                let not_send = Rc::new(probe);
+                woken.await.ok();
+                drop(not_send);
+            });
+            task.detach();
+        },
+    ];
+    for spawn in spawns {
+        for wake_on_other_thread in [false, true] {
+            let (wake, woken) = oneshot::channel::<()>();
+            let probe = drop_scheduler_on_another_thread(|scheduler, probe| {
+                spawn(scheduler, probe, woken);
+                scheduler.run();
+            });
+
+            if wake_on_other_thread {
+                std::thread::spawn(move || wake.send(()))
+                    .join()
+                    .unwrap()
+                    .ok();
+                assert!(probe.drops.lock().is_empty());
+            } else {
+                wake.send(()).ok();
+                assert_eq!(probe.drops.lock().len(), 1);
+                assert_eq!(probe.drops.lock()[0].thread, std::thread::current().id());
+            }
+        }
+    }
+}
+
+#[test]
+fn teardown_reclaims_every_parked_task_among_many_finished_ones() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let probe = DropProbe::new();
+    let mut wakes = Vec::new();
+    for _ in 0..100 {
+        scheduler.background().spawn(async {}).detach();
+        let (wake, woken) = oneshot::channel::<()>();
+        wakes.push(wake);
+        let task_probe = probe.share();
+        scheduler
+            .background()
+            .spawn(async move {
+                woken.await.ok();
+                drop(task_probe);
+            })
+            .detach();
+        scheduler.run();
+    }
+
+    scheduler.drain_tasks();
+    assert_eq!(probe.drops.lock().len(), 100);
+}
+
+#[test]
+fn panicking_background_task_restores_the_main_thread_context() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    scheduler
+        .background()
+        .spawn(async { panic!("expected task panic") })
+        .detach();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scheduler.run())).unwrap_err();
+    assert!(scheduler.is_main_thread());
+}
