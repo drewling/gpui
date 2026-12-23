@@ -20,7 +20,7 @@ doctest = false
 
 [features]
 test-support = []
-# Retained for callers that enabled worker support before session queues were unified.
+#[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]
 wasm-threads = []
 
 [dependencies]

@@ -26,6 +26,9 @@ There is no GPUI SHA input or approval pause after planning.
 Start a branch from current GPUI `main` with a clean working tree. Set
 `VERSION` and `RELEASE_DATE` to the agreed values (examples below).
 Review both `#[deprecated(...)]` and `#[cfg_attr(..., deprecated(...))]`.
+Include `Cargo.toml` files: deprecated Cargo features use a `#[deprecated(...)]`
+comment immediately above the feature. Find both forms with
+`rg 'deprecated\(' crates -g '*.rs' -g Cargo.toml`.
 For new deprecations, set `since` to `VERSION` and keep the deprecated API
 for this release. Don't reset `since` on older deprecations.
 

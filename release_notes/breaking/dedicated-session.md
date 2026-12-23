@@ -17,6 +17,10 @@ to enqueue runnables without blocking. Run and drop them on the same session
 thread. Keep draining the queue while any submitted future can still wake.
 Dropping a worker startup callback before it runs cancels the queued work.
 
+The `gpui_scheduler` feature `wasm-threads` is deprecated and has no effect.
+Remove it from your dependency features. `gpui_platform_web` still uses
+`multithreaded` to enable Web Workers.
+
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs now require `Send` but no longer need `Sync`.
 Panics from submitted futures propagate to their awaiters rather than
