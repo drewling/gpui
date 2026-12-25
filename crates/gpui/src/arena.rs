@@ -76,6 +76,10 @@ impl Chunk {
     fn reset(&mut self) {
         self.offset = self.start;
     }
+
+    fn capacity(&self) -> usize {
+        self.end.addr() - self.start.addr()
+    }
 }
 
 pub struct Arena {
@@ -94,10 +98,18 @@ impl Drop for Arena {
 }
 
 impl Arena {
+    const NORMAL_CHUNK_LIMIT: NonZeroUsize = NonZeroUsize::new(256 * 1024).unwrap();
+
     pub fn new(chunk_size: usize) -> Self {
+        Self::with_initial_capacity(chunk_size, Self::NORMAL_CHUNK_LIMIT.get())
+    }
+
+    pub(crate) fn with_initial_capacity(chunk_size: usize, initial: usize) -> Self {
         let chunk_size = NonZeroUsize::try_from(chunk_size).unwrap();
+        let initial = NonZeroUsize::try_from(initial).unwrap();
         Self {
-            chunks: vec![Chunk::new(chunk_size)],
+            // Keep the full chunk size available for large elements and events.
+            chunks: vec![Chunk::new(chunk_size.min(initial))],
             elements: Vec::new(),
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
@@ -107,7 +119,7 @@ impl Arena {
     }
 
     pub fn capacity(&self) -> usize {
-        self.chunks.len() * self.chunk_size.get()
+        self.chunks.iter().map(Chunk::capacity).sum()
     }
 
     /// Marks the start of a scope (e.g. a window draw) whose allocations must stay
@@ -151,8 +163,10 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
-            self.chunks[chunk_index].reset();
+        // Release burst capacity once a smaller frame no longer uses it.
+        self.chunks.truncate(self.current_chunk_index + 1);
+        for chunk in &mut self.chunks {
+            chunk.reset();
         }
         self.current_chunk_index = 0;
     }
@@ -194,14 +208,28 @@ impl Arena {
     #[inline(never)]
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
         self.current_chunk_index += 1;
-        if self.current_chunk_index >= self.chunks.len() {
-            self.chunks.push(Chunk::new(self.chunk_size));
-            assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
-            log::trace!(
-                "increased element arena capacity to {}kb",
-                self.capacity() / 1024,
-            );
+        if let Some(chunk) = self.chunks.get_mut(self.current_chunk_index)
+            && let Some(pointer) = chunk.allocate(layout)
+        {
+            return pointer.as_ptr();
         }
+        self.chunks.truncate(self.current_chunk_index);
+        let required = layout
+            .size()
+            .checked_add(layout.align() - 1)
+            .expect("arena allocation size overflow");
+        let normal = self.chunk_size.min(Self::NORMAL_CHUNK_LIMIT);
+        let chunk_size = if required > normal.get() {
+            self.chunk_size
+        } else {
+            normal
+        };
+        self.chunks.push(Chunk::new(chunk_size));
+        assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
+        log::trace!(
+            "increased element arena capacity to {}kb",
+            self.capacity() / 1024,
+        );
         let current_chunk = &mut self.chunks[self.current_chunk_index];
         if let Some(pointer) = current_chunk.allocate(layout) {
             pointer.as_ptr()
@@ -309,6 +337,35 @@ mod tests {
         arena.alloc(|| 4u32);
 
         assert_eq!(arena.capacity(), 24);
+    }
+
+    #[test]
+    fn large_events_still_fit_and_unused_chunks_are_released() {
+        let mut arena = Arena::new(1024 * 1024);
+        let initial = arena.capacity();
+        assert!(initial < 1024 * 1024);
+        arena.alloc(|| [0u8; 256 * 1024]);
+        arena.alloc(|| 1u8);
+        assert_eq!(arena.capacity(), initial * 2);
+        arena.clear();
+        let event = arena.alloc(|| [7u8; 256 * 1024 + 1]);
+        assert_eq!(event[256 * 1024], 7);
+        assert_eq!(arena.capacity(), initial + 1024 * 1024);
+        arena.clear();
+        arena.alloc(|| 1u8);
+        arena.clear();
+        assert_eq!(arena.capacity(), initial);
+    }
+
+    #[test]
+    fn small_event_buffer_releases_overflow_after_a_quiet_frame() {
+        let mut arena = Arena::with_initial_capacity(1024 * 1024, 16 * 1024);
+        let event = arena.alloc(|| [7u8; 32 * 1024]);
+        assert_eq!(event[32767], 7);
+        arena.clear();
+        arena.alloc(|| 1u8);
+        arena.clear();
+        assert_eq!(arena.capacity(), 16 * 1024);
     }
 
     #[test]
