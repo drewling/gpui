@@ -2250,15 +2250,21 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
         let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        let presented = this.renderer.draw(scene);
         drop(this);
+        if let Some(view_link) = &self.2 {
+            // Hull patch: GPUI counts the frame as done either way, so a dropped one is asked
+            // for again here or the window keeps the old picture.
+            if presented {
+                view_link.did_present();
+            } else {
+                view_link.did_drop();
+            }
+        }
         native_views::apply_layout(&self.0, native_view_layout);
     }
 
@@ -3147,6 +3153,10 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
         }
         _ => {}
     }
+    // Hull patch: input is how someone meets a window that stopped drawing.
+    if let FrameSource::View(frames) = &lock.frame_source {
+        frames.report_if_late();
+    }
     if lock.native_views.is_delivering_press_kept_by_gpui() {
         return;
     }
@@ -3773,6 +3783,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        require_presentation: frames.take_dropped(),
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);

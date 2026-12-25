@@ -185,6 +185,8 @@ struct FrameDemand {
     presented: Cell<bool>,
     /// When the oldest unpresented frame was asked for, and whether it was reported late.
     wanted: Cell<Option<(Instant, bool)>>,
+    /// Hull patch: the last frame got no drawable, so its scene still has to be presented.
+    dropped: Cell<bool>,
 }
 
 impl FrameDemand {
@@ -252,8 +254,9 @@ impl DisplayLinkFrames {
     }
 
     pub fn resume(&self) {
-        // Anything asked for while hidden is not late.
-        self.demand.wanted.set(None);
+        // Anything asked for while hidden is not late. A tick is now due, so start the clock: a
+        // link that never fires is then late even if nothing asks for another frame.
+        self.demand.wanted.set(Some((Instant::now(), false)));
         self.demand.active.set(true);
         self.link.borrow().set_paused(false);
     }
@@ -290,6 +293,14 @@ impl DisplayLinkFrames {
         }
     }
 
+    /// Hull patch: reports a frame still waiting. Input reaches a stuck window even when nothing
+    /// asks for another frame.
+    pub fn report_if_late(&self) {
+        if self.demand.wanted.get().is_some() {
+            self.report_late(self.demand.waiting(Instant::now()));
+        }
+    }
+
     pub fn has_pending_wake(&self) -> bool {
         self.demand.woken.get()
     }
@@ -301,6 +312,18 @@ impl DisplayLinkFrames {
     pub fn did_present(&self) {
         self.report_late(self.demand.served(Instant::now()));
         self.demand.presented.set(true);
+        self.demand.dropped.set(false);
+    }
+
+    /// Hull patch: the frame got no drawable, so it is still wanted.
+    pub fn did_drop(&self) {
+        self.demand.dropped.set(true);
+        self.wake();
+    }
+
+    /// Hull patch: whether this tick has to present the scene of a dropped frame.
+    pub fn take_dropped(&self) -> bool {
+        self.demand.dropped.take()
     }
 
     /// Whether an input-triggered draw can present immediately without

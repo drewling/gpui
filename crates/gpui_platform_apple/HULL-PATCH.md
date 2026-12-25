@@ -20,6 +20,9 @@ shader header picks up the patched `BorderStyle::Clear`.
   only while native views are; on an opaque layer the cleared pixels show black.
 - `src/display_link.rs`: `report_late_frames` hears of a requested frame still not presented after a
   second, with whether the link was paused, and `src/metal_renderer.rs`'s `last_drawable_ms` says how
-  long the latest `nextDrawable()` blocked. Hull logs them; nothing restarts drawing (#7736).
+  long the latest `nextDrawable()` blocked. Hull logs them; nothing restarts drawing (#7736). A
+  resumed link starts the clock and input checks it, so a link that never fires is reported too.
+- `src/metal_renderer.rs`: `draw` returns false when `nextDrawable()` gives nothing. The macOS
+  window then presents the same scene on the next tick instead of counting it as shown (#7736).
 
 Drop the cutout patch when upstream gains an equivalent.
