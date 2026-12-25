@@ -2,8 +2,8 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BorderStyle, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
@@ -44,6 +45,7 @@ const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
+const MIN_INSTANCE_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
@@ -59,13 +61,15 @@ pub fn new_renderer(
 
 pub struct InstanceBufferPool {
     buffer_size: usize,
+    previous_usage: usize,
     buffers: Vec<InstanceBuffer>,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: MIN_INSTANCE_BUFFER_SIZE,
+            previous_usage: 0,
             buffers: Vec::new(),
         }
     }
@@ -82,6 +86,7 @@ unsafe impl Send for InstanceBuffer {}
 impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
+        self.previous_usage = buffer_size;
         self.buffers.clear();
     }
 
@@ -110,11 +115,27 @@ impl InstanceBufferPool {
         })
     }
 
-    fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
+    fn release(&mut self, (buffer, used): (InstanceBuffer, usize)) {
+        if buffer.size != self.buffer_size {
+            return;
+        }
+
+        // Wait for two small frames so alternating large and small windows keep their buffers.
+        let recent = used.max(self.previous_usage).max(MIN_INSTANCE_BUFFER_SIZE);
+        self.previous_usage = used;
+        if recent <= self.buffer_size / 4 {
+            self.reset(recent.next_power_of_two());
+        } else if self.buffers.len() < 2 {
             self.buffers.push(buffer)
         }
     }
+}
+
+static LAST_DRAWABLE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Hull patch: how long the latest `nextDrawable()` blocked, in milliseconds.
+pub fn last_drawable_ms() -> u64 {
+    LAST_DRAWABLE_MS.load(Ordering::Relaxed)
 }
 
 pub struct MetalRenderer {
@@ -132,6 +153,7 @@ pub struct MetalRenderer {
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    glass_cutout_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -196,7 +218,7 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(2);
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.
@@ -316,6 +338,7 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        let glass_cutout_pipeline_state = build_glass_cutout_pipeline_state(&device, &library)?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -399,6 +422,7 @@ impl MetalRenderer {
             shadows_pipeline_state,
             quads_pipeline_state,
             opaque_quads_pipeline_state,
+            glass_cutout_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -470,12 +494,21 @@ impl MetalRenderer {
         };
         // Native views sit beneath the layer, so it can only be opaque, and
         // eligible for direct-to-display presentation, while none are showing.
-        let shows_native_views = !scene.native_views.is_empty();
+        // Hull patch: a glass cutout clears the layer to show the native glass beneath, so it
+        // needs a translucent layer too; on an opaque one the cleared pixels show black.
+        let shows_native_views = !scene.native_views.is_empty()
+            || scene
+                .quads
+                .iter()
+                .any(|quad| quad.border_style == BorderStyle::Clear);
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        let asked = std::time::Instant::now();
+        let drawable = layer.nextDrawable();
+        LAST_DRAWABLE_MS.store(asked.elapsed().as_millis() as u64, Ordering::Relaxed);
+        let Some(drawable) = drawable else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -775,7 +808,18 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range, instance_bindings, &command_encoder)
+                    // Hull patch: draw runs of glass cutout quads with the clearing pipeline.
+                    let is_clear = |i: usize| scene.quads[i].border_style == BorderStyle::Clear;
+                    let mut start = range.start;
+                    while start < range.end {
+                        let clear = is_clear(start);
+                        let mut end = start + 1;
+                        while end < range.end && is_clear(end) == clear {
+                            end += 1;
+                        }
+                        self.draw_quads(start..end, clear, instance_bindings, &command_encoder);
+                        start = end;
+                    }
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1014,6 +1058,7 @@ impl MetalRenderer {
     fn draw_quads(
         &self,
         quads: Range<usize>,
+        clear: bool,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
@@ -1021,7 +1066,11 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(if clear {
+            &self.glass_cutout_pipeline_state
+        } else {
+            &self.quads_pipeline_state
+        });
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1394,6 +1443,40 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
+/// Hull patch: the quad pipeline with blending that multiplies the destination by
+/// one minus the quad's coverage, which clears the scene inside the quad.
+fn build_glass_cutout_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str("quad_vertex"))
+        .context("locating vertex function quad_vertex")?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str("quad_fragment"))
+        .context("locating fragment function quad_fragment")?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str("glass_cutout")));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .context("creating glass cutout render pipeline")
+}
+
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
     write_depth: bool,
@@ -1533,7 +1616,8 @@ impl InstanceBufferWriter {
 
     fn grow(&mut self, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
-        let buffer_size = (pool.buffer_size * 2)
+        let buffer_size = (self.current.size * 2)
+            .max(pool.buffer_size)
             .max(required.next_power_of_two())
             .min(MAX_INSTANCE_BUFFER_SIZE);
         anyhow::ensure!(
@@ -1557,7 +1641,7 @@ impl InstanceBufferWriter {
         Ok(())
     }
 
-    fn finish(self) -> InstanceBuffer {
+    fn finish(self) -> (InstanceBuffer, usize) {
         let Self {
             unified_memory,
             filled,
@@ -1586,8 +1670,13 @@ impl InstanceBufferWriter {
 
         // Metal retains encoded resources until the command buffer completes.
         // Only the final, largest buffer is worth keeping in the pool.
-        drop(filled);
-        current
+        // A spill makes the last offset alone understate this frame's needs.
+        let used = if filled.is_empty() {
+            offset
+        } else {
+            current.size
+        };
+        (current, used)
     }
 }
 
@@ -1778,6 +1867,30 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn large_frame_buffers_retire_after_two_small_frames() -> Result<()> {
+        let device = MetalRenderer::create_device()?;
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let frame = |bytes| -> Result<_> {
+            let mut writer = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
+            writer.write(&vec![0u8; bytes])?;
+            Ok(writer.finish())
+        };
+        let large = 4 * 1024 * 1024;
+        let pending = frame(large)?;
+        for bytes in [1024, large, 1024] {
+            let completed = frame(bytes)?;
+            pool.lock().release(completed);
+            assert_eq!(pool.lock().buffer_size, large);
+        }
+        let small = frame(1024)?;
+        pool.lock().release(small);
+        pool.lock().release(pending);
+        assert!(pool.lock().buffers.is_empty());
+        assert_eq!(frame(1024)?.0.size, MIN_INSTANCE_BUFFER_SIZE);
         Ok(())
     }
 
