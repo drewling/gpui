@@ -12,9 +12,14 @@ use objc2_metal::{
 use parking_lot::Mutex;
 use std::{borrow::Cow, ptr::NonNull, sync::Arc};
 
-const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(1024),
-    height: DevicePixels(1024),
+const IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
+
+const GLYPH_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(256),
+    height: DevicePixels(256),
 };
 
 const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -22,11 +27,15 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(16384),
 };
 
-const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+fn is_dedicated_size(size: Size<DevicePixels>, is_image: bool) -> bool {
+    let limit = if is_image {
+        IMAGE_ATLAS_SIZE.width
+    } else {
+        GLYPH_ATLAS_SIZE.width
+    };
+    size.width > limit || size.height > limit
 }
 
 pub(crate) struct MetalAtlasFrameGuard {
@@ -267,7 +276,7 @@ impl MetalAtlasTextures {
                 && size.height <= MAX_ATLAS_SIZE.height,
             "atlas tile dimensions {size:?} exceed maximum texture size {MAX_ATLAS_SIZE:?}"
         );
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_size(size, is_image);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -298,11 +307,13 @@ impl MetalAtlasTextures {
     ) -> Result<&mut MetalAtlasTexture> {
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
+        } else if is_image {
+            IMAGE_ATLAS_SIZE
         } else {
-            DEFAULT_ATLAS_SIZE
+            GLYPH_ATLAS_SIZE
         };
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
+        // SAFETY: Both dimensions are positive and bounded by MAX_ATLAS_SIZE.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -603,8 +614,8 @@ mod tests {
             height: DevicePixels(64),
         };
         let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
+            width: DevicePixels(250),
+            height: DevicePixels(250),
         };
 
         let keeper_key = make_image_key(1, 0);
@@ -742,6 +753,14 @@ mod tests {
     }
 
     #[test]
+    fn medium_images_stay_packed_when_glyph_pages_are_smaller() {
+        let medium = size(DevicePixels(500), DevicePixels(100));
+        assert!(!super::is_dedicated_size(medium, true));
+        assert!(super::is_dedicated_size(medium, false));
+        assert!(!super::is_dedicated_size(super::GLYPH_ATLAS_SIZE, false));
+    }
+
+    #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
         let Some(atlas) = create_atlas() else {
             return;
@@ -767,6 +786,9 @@ mod tests {
             wide_texture.allocatedSize().max(1400 * 300 * 4)
         );
 
+        let packed = atlas.metal_texture(small_tile.texture_id).unwrap();
+        assert_eq!((packed.width(), packed.height()), (512, 512));
+
         atlas.remove(&wide_key);
         assert!(atlas.metal_texture(wide_tile.texture_id).is_none());
         assert!(atlas.metal_texture(small_tile.texture_id).is_some());
@@ -779,7 +801,7 @@ mod tests {
         };
 
         let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
@@ -809,7 +831,7 @@ mod tests {
         };
 
         let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
